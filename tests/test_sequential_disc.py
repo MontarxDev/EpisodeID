@@ -113,7 +113,7 @@ def test_filter_majority_letter():
     assert names == ["E1_t01.mkv", "E2_t02.mkv", "E3_t03.mkv"]
 
 
-def test_blended_conf_raises_weak_sequential():
+def test_dialogue_confidence_is_not_inflated_by_layout():
     episodes = _eps(1, 6)
     paths = [Path(f"D{i}_t0{i}.mkv") for i in range(1, 4)]
     results = [MatchResult(path=p, sample_quality=90) for p in paths]
@@ -121,9 +121,10 @@ def test_blended_conf_raises_weak_sequential():
     for i in range(3):
         matrix[i][i] = 50.0  # exact sequential weak dialogue
     out = reassign_sequential_disc(results, episodes, paths, matrix)
-    # blended 0.50*50 + 0.50*90 = 70
     assert out[0].episode == 1
-    assert out[0].confidence >= 65
+    # 50 stays 50 — a fixed layout score of 90 must not lift it over the threshold
+    assert out[0].confidence == 50.0
+    assert out[0].low_confidence is True
     assert "sequential_prior" in out[0].flags
 
 
