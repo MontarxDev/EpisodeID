@@ -52,7 +52,9 @@ def _build_provenance() -> dict[str, Any]:
         src = inspect.getsource(matcher_mod.reassign_sequential_disc)
         prov["matcher_sha12"] = hashlib.sha256(src.encode()).hexdigest()[:12]
         prov["sequential_mode"] = (
-            "strict"
+            "dialogue_order_penalty"
+            if "order_penalty" in src and "layout_conf" not in src
+            else "strict"
             if "STRICT sequential" in src and "cand_ranks" not in src
             else "soft_pm1"
             if "cand_ranks" in src

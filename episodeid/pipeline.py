@@ -162,8 +162,16 @@ def _process_one_file(
     episodes: list[Episode],
     settings: Settings,
     series: SeriesInfo,
+    *,
+    sample_offset_minutes: float | None = None,
+    sample_duration_minutes: float | None = None,
 ) -> tuple[MatchResult, list[float]]:
-    """Extract + match one video; returns (result, score_row)."""
+    """Extract + match one video; returns (result, score_row).
+
+    ``sample_offset_minutes`` and ``sample_duration_minutes`` together pin the
+    sample to a split-row time range. Adaptive windows and extra passes stay
+    inside that range instead of re-reading the whole file.
+    """
     if settings.skip_already_named and is_already_named(path.name):
         from episodeid.edge_cases import parse_named_episode
 
@@ -193,13 +201,20 @@ def _process_one_file(
             [0.0] * len(episodes),
         )
 
+    explicit_window = (
+        sample_offset_minutes is not None and sample_duration_minutes is not None
+    )
     sample = sample_dialogue(
         path,
-        offset_minutes=settings.offset_minutes,
-        scan_duration_minutes=settings.scan_duration_minutes,
+        offset_minutes=(
+            sample_offset_minutes if explicit_window else settings.offset_minutes
+        ),
+        scan_duration_minutes=(
+            sample_duration_minutes if explicit_window else settings.scan_duration_minutes
+        ),
         max_lines=settings.max_lines,
         prefer_english=True,
-        adaptive=True,
+        adaptive=not explicit_window,
     )
     duration = sample.duration_sec or probe_duration_seconds(path)
 
@@ -264,7 +279,8 @@ def _process_one_file(
 
     # Escalate: extra mid/late windows when first pass is weak
     if (
-        escalate_on
+        not explicit_window
+        and escalate_on
         and max_extra > 0
         and match.confidence < escalate_below
         and duration > 600
@@ -362,6 +378,7 @@ def _second_pass_resolve(
     score_matrix: list[list[float]],
     episodes: list[Episode],
     settings: Settings,
+    blocked: set[tuple[int, int]] | None = None,
 ) -> list[MatchResult]:
     """Re-assign problem rows against still-free episodes.
 
@@ -385,6 +402,8 @@ def _second_pass_resolve(
         # Layout-backed rows always occupy their slot even if mid confidence
         if "sequential_disc" in (r.flags or []) and r.season is not None and r.episode is not None:
             assigned.add((int(r.season), int(r.episode)))
+    for season, episode in blocked or ():
+        assigned.add((int(season), int(episode)))
 
     # Multipart exceptions: same SxxExx allowed
     multipart_ok: set[tuple[int, int]] = set()
@@ -1325,16 +1344,14 @@ def retry_problem_rows(
         progress(ProgressEvent("done", 0, 0, "No problem rows to retry"))
         return plan
 
-    results: list[MatchResult] = []
-    score_matrix: list[list[float]] = []
-    # Keep good rows fixed as assigned
-    for i, row in enumerate(plan):
-        if any(i == pi for pi, _ in problems):
-            continue
-    # Build synthetic results for full reassignment of problem set only
+    problem_ids = {i for i, _ in problems}
+    blocked = _episodes_locked_by_good_rows(
+        plan, problem_ids, low_threshold=settings.low_threshold
+    )
+
     problem_results: list[MatchResult] = []
     problem_scores: list[list[float]] = []
-    for n, (idx, row) in enumerate(problems, start=1):
+    for n, (_idx, row) in enumerate(problems, start=1):
         progress(
             ProgressEvent(
                 "extract",
@@ -1344,7 +1361,15 @@ def retry_problem_rows(
                 path=str(row.path),
             )
         )
-        match, scores = _process_one_file(row.path, episodes, settings, series)
+        window = _split_sample_window(row)
+        match, scores = _process_one_file(
+            row.path,
+            episodes,
+            settings,
+            series,
+            sample_offset_minutes=window[0] if window else None,
+            sample_duration_minutes=window[1] if window else None,
+        )
         problem_results.append(match)
         problem_scores.append(scores)
 
@@ -1354,10 +1379,17 @@ def retry_problem_rows(
         score_matrix=problem_scores,
         low_threshold=settings.low_threshold,
         auto_threshold=settings.auto_threshold,
+        blocked=blocked,
     )
+    _release_blocked_claims(problem_results, blocked)
     problem_results = _second_pass_resolve(
-        problem_results, problem_scores, episodes, settings
+        problem_results,
+        problem_scores,
+        episodes,
+        settings,
+        blocked=blocked,
     )
+    _release_blocked_claims(problem_results, blocked)
 
     # Rebuild only problem indices into a mini plan then splice
     output_root = _resolve_output_root(folder, settings)
@@ -1375,9 +1407,96 @@ def retry_problem_rows(
         rename_in_place=getattr(settings, "rename_in_place", False),
     )
     new_plan = list(plan)
-    for (idx, _), new_row in zip(problems, mini):
+    for (idx, old), new_row in zip(problems, mini):
         if "retry_resolved" not in new_row.flags:
             new_row.flags.append("retried")
+        if getattr(old, "row_kind", "rename") == "split":
+            new_row.row_kind = "split"
+            new_row.split_start = old.split_start
+            new_row.split_end = old.split_end
+            new_row.original_name = old.original_name
+            new_row.path = old.path
+            if old.target_dir is not None:
+                new_row.target_dir = old.target_dir
         new_plan[idx] = new_row
     progress(ProgressEvent("done", len(problems), len(problems), f"Retried {len(problems)} row(s)"))
     return new_plan
+
+
+def _is_multipart_flags(flags: list[str] | None) -> bool:
+    return any(f == "multipart" or str(f).startswith("multipart:") for f in (flags or []))
+
+
+def _episodes_locked_by_good_rows(
+    plan: list[RenamePlanRow],
+    problem_ids: set[int],
+    *,
+    low_threshold: float,
+) -> set[tuple[int, int]]:
+    """Episodes already held by good rows. Retry must not claim them.
+
+    A multipart code stays available when another part of that episode is the
+    row being retried. Otherwise part 2 could not keep the shared code.
+    """
+    problem_multipart: set[tuple[int, int]] = set()
+    for i, row in enumerate(plan):
+        if i not in problem_ids or row.season is None or row.episode is None:
+            continue
+        if _is_multipart_flags(row.flags):
+            problem_multipart.add((int(row.season), int(row.episode)))
+
+    locked: set[tuple[int, int]] = set()
+    for i, row in enumerate(plan):
+        if i in problem_ids or row.season is None or row.episode is None:
+            continue
+        if getattr(row, "row_kind", "rename") == "inventory_skip":
+            continue
+        code = (int(row.season), int(row.episode))
+        multipart = _is_multipart_flags(row.flags)
+        if multipart and code in problem_multipart:
+            continue
+        trusted = "trusted_filename" in row.flags or "already_named" in row.flags
+        good = trusted or (
+            row.selected and not row.error
+        ) or (
+            row.confidence >= low_threshold and not row.error and "duplicate_global" not in row.flags
+        )
+        if good:
+            locked.add(code)
+    return locked
+
+
+def _split_sample_window(row: RenamePlanRow) -> tuple[float, float] | None:
+    if getattr(row, "row_kind", "rename") != "split":
+        return None
+    if row.split_start is None or row.split_end is None:
+        return None
+    if row.split_end <= row.split_start:
+        return None
+    return (
+        float(row.split_start) / 60.0,
+        max(0.1, (float(row.split_end) - float(row.split_start)) / 60.0),
+    )
+
+
+def _release_blocked_claims(
+    results: list[MatchResult],
+    blocked: set[tuple[int, int]],
+) -> None:
+    """Drop a retry match that still points at an episode a good row holds."""
+    if not blocked:
+        return
+    for result in results:
+        if result.season is None or result.episode is None:
+            continue
+        if "trusted_filename" in (result.flags or []):
+            continue
+        if (int(result.season), int(result.episode)) not in blocked:
+            continue
+        result.season = None
+        result.episode = None
+        result.title = None
+        result.low_confidence = True
+        result.confidence = min(float(result.confidence or 0.0), 40.0)
+        if "review" not in result.flags:
+            result.flags.append("review")

@@ -26,6 +26,39 @@ def sanitize_filename(name: str, replacement: str = "") -> str:
     return name or "untitled"
 
 
+def sanitize_proposed_filename(name: str) -> str:
+    """Single path segment. Directory prefixes and ``..`` cannot survive."""
+    text = (name or "").replace("\\", "/").strip()
+    base = text.split("/")[-1].strip()
+    base = sanitize_filename(base)
+    if base in {"", ".", ".."}:
+        return "untitled"
+    return base
+
+
+def safe_rename_destination(target_dir: Path, proposed_name: str) -> Path:
+    """Destination that is a direct child of ``target_dir`` after resolution."""
+    root = Path(target_dir).resolve()
+    safe = sanitize_proposed_filename(proposed_name)
+    dest = (root / safe).resolve()
+    if dest == root or dest.parent != root:
+        raise ValueError(f"Proposed name escapes output directory: {proposed_name}")
+    return dest
+
+
+def sidecar_destination(video_src: Path, video_dest: Path, sidecar: Path) -> Path:
+    """Keep a language suffix such as ``.en.srt`` when the video stem changes."""
+    stem = video_src.stem
+    name = sidecar.name
+    if name.startswith(stem) and name.lower().endswith(".srt"):
+        tail = name[len(stem):]
+    else:
+        tail = ".srt"
+    if not tail.lower().endswith(".srt"):
+        tail = f"{tail}.srt"
+    return video_dest.with_name(video_dest.stem + tail)
+
+
 def is_already_named(filename: str) -> bool:
     return bool(_ALREADY_NAMED_RE.search(filename))
 
@@ -197,13 +230,18 @@ def build_plan_row(
         any(f in row.flags for f in extra_flags)
         or (row.error and "no_english" in (row.error or "").lower())
     )
+    weak = bool(result.low_confidence) or "low_confidence" in (result.flags or [])
     if is_extra:
         row.selected = False
         if "likely_extra" not in row.flags and row.error and "no_english" in (row.error or "").lower():
             row.flags.append("likely_extra")
-    elif result.confidence >= auto_threshold and "duplicate_claim" not in result.flags:
+    elif weak or "duplicate_claim" in result.flags:
+        # Dialogue below the low threshold must not be auto-selected, even when
+        # a layout prior previously inflated the displayed confidence.
+        row.selected = False
+    elif result.confidence >= auto_threshold:
         row.selected = True
-    elif result.confidence >= low_threshold and "duplicate_claim" not in result.flags:
+    elif result.confidence >= low_threshold:
         row.selected = True  # medium: selected but flagged review
     else:
         row.selected = False
@@ -254,7 +292,12 @@ def apply_renames(
             failures.append({"path": str(src), "error": f"Cannot create directory: {exc}"})
             continue
 
-        dest = target_dir / row.proposed_name
+        try:
+            dest = safe_rename_destination(target_dir, row.proposed_name)
+        except ValueError as exc:
+            failures.append({"path": str(src), "error": str(exc)})
+            continue
+        row.proposed_name = dest.name
         try:
             if dest.exists() and dest.resolve() != src.resolve():
                 failures.append({"path": str(src), "error": f"Target exists: {dest.name}"})
@@ -265,6 +308,9 @@ def apply_renames(
         except OSError:
             pass
 
+        from episodeid.extractor import iter_sidecar_srts
+
+        sidecars = iter_sidecar_srts(src)
         try:
             try:
                 src.rename(dest)
@@ -277,6 +323,7 @@ def apply_renames(
         entry = {"type": "rename", "from": str(src), "to": str(dest)}
         successes.append(entry)
         undo_entries.append(entry)
+        _move_sidecar_srts(src, dest, sidecars, successes, failures, undo_entries)
         row.path = dest
         row.original_name = dest.name
 
@@ -366,7 +413,13 @@ def apply_splits(
                             handled.add(id(row))
                             continue
                         target_dir = row.target_dir or src.parent
-                        dest = target_dir / row.proposed_name
+                        try:
+                            dest = safe_rename_destination(target_dir, row.proposed_name)
+                        except ValueError as exc:
+                            failures.append({"path": str(src), "error": str(exc)})
+                            handled.add(id(row))
+                            continue
+                        row.proposed_name = dest.name
                         try:
                             target_dir.mkdir(parents=True, exist_ok=True)
                             if dest.exists():
@@ -417,8 +470,14 @@ def apply_splits(
                 failures.append({"path": str(src), "error": "Source file missing"})
                 continue
             target_dir = row.target_dir or src.parent
-            dest = target_dir / row.proposed_name
             try:
+                dest = safe_rename_destination(target_dir, row.proposed_name)
+            except ValueError as exc:
+                failures.append({"path": str(src), "error": str(exc)})
+                continue
+            row.proposed_name = dest.name
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
                 split_file_segment(src, float(row.split_start), float(row.split_end), dest)
             except Exception as exc:
                 failures.append({"path": str(src), "error": str(exc)})
@@ -452,6 +511,40 @@ def apply_all_selected(
     if undo_dir is not None and successes:
         _append_undo(undo_dir, successes)
     return successes, failures
+
+
+def _move_sidecar_srts(
+    video_src: Path,
+    video_dest: Path,
+    sidecars: list[Path],
+    successes: list[dict],
+    failures: list[dict],
+    undo_entries: list[dict],
+) -> None:
+    """Move matching .srt sidecars next to the renamed video. Undo moves them back."""
+    for sidecar in sidecars:
+        if not sidecar.exists():
+            continue
+        dest = sidecar_destination(video_src, video_dest, sidecar)
+        try:
+            if dest.exists() and dest.resolve() != sidecar.resolve():
+                failures.append(
+                    {"path": str(sidecar), "error": f"Sidecar target exists: {dest.name}"}
+                )
+                continue
+            if sidecar.resolve() == dest.resolve():
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                sidecar.rename(dest)
+            except OSError:
+                shutil.move(str(sidecar), str(dest))
+        except OSError as exc:
+            failures.append({"path": str(sidecar), "error": str(exc)})
+            continue
+        entry = {"type": "sidecar", "from": str(sidecar), "to": str(dest)}
+        successes.append(entry)
+        undo_entries.append(entry)
 
 
 def _append_undo(undo_dir: Path, entries: list[dict]) -> None:
@@ -496,6 +589,7 @@ def undo_last(undo_dir: Path) -> tuple[list[dict], list[dict]]:
                 failures.append({"path": str(created), "error": str(exc)})
             continue
 
+        # rename and sidecar: move the file back to its previous path
         src = created
         dest = Path(op["from"])
         if not src.exists():
@@ -569,11 +663,20 @@ def _claim_rank(row: RenamePlanRow) -> tuple:
     return (trusted, float(row.confidence), selected, kind_rank, float(row.sample_quality or 0))
 
 
+def _is_multipart_row(row: RenamePlanRow) -> bool:
+    return any(
+        f == "multipart" or str(f).startswith("multipart:") for f in (row.flags or [])
+    )
+
+
 def apply_global_unique_assignment(rows: list[RenamePlanRow]) -> list[RenamePlanRow]:
     """Ensure each SxxExx is claimed by at most one *selected* row across the whole plan.
 
     Cross-disc disc-by-disc scans only de-dupe per disc; this pass runs after merge.
     Losers are unselected and flagged ``duplicate_global`` (identity kept for review).
+
+    Two or more multipart rows of the same code (Part 1 and Part 2) are one
+    episode split across files. They stay selected. Plain duplicates still lose.
     """
     by_code: dict[tuple[int, int], list[int]] = {}
     for i, row in enumerate(rows):
@@ -588,9 +691,20 @@ def apply_global_unique_assignment(rows: list[RenamePlanRow]) -> list[RenamePlan
     for _code, idxs in by_code.items():
         if len(idxs) < 2:
             continue
-        ranked = sorted(idxs, key=lambda i: _claim_rank(rows[i]), reverse=True)
+        multipart_idxs = [i for i in idxs if _is_multipart_row(rows[i])]
+        # A real multi-part set is two or more part files, not a lone disc id.
+        protect = set(multipart_idxs) if len(multipart_idxs) >= 2 else set()
+        for i in protect:
+            rows[i].flags = [f for f in rows[i].flags if f != "duplicate_global"]
+        compete = [i for i in idxs if i not in protect]
+        if len(compete) < 2:
+            if len(compete) == 1:
+                only = rows[compete[0]]
+                only.flags = [f for f in only.flags if f != "duplicate_global"]
+            continue
+        ranked = sorted(compete, key=lambda i: _claim_rank(rows[i]), reverse=True)
         winner = ranked[0]
-        any_selected = any(rows[i].selected for i in idxs)
+        any_selected = any(rows[i].selected for i in compete)
         for i in ranked[1:]:
             r = rows[i]
             if "duplicate_global" not in r.flags:

@@ -200,6 +200,18 @@ def pick_subtitle_track(
     return tracks[0]
 
 
+def is_sidecar_srt(video: Path, candidate: Path) -> bool:
+    """True when ``candidate`` is this video's .srt, including ``.en.srt``.
+
+    ``track2.srt`` is not a sidecar of ``track.mkv``.
+    """
+    if candidate.suffix.lower() != ".srt":
+        return False
+    name = candidate.name
+    stem = video.stem
+    return name == f"{stem}.srt" or name.startswith(f"{stem}.")
+
+
 def find_external_subtitle(video: Path) -> Path | None:
     stem = video.with_suffix("")
     candidates = [
@@ -214,26 +226,124 @@ def find_external_subtitle(video: Path) -> Path | None:
         if c.exists():
             return c
     for c in sorted(video.parent.glob(video.stem + "*.srt")):
-        return c
+        if c.is_file() and is_sidecar_srt(video, c):
+            return c
     return None
 
 
-def _parse_srt_file(path: Path, max_lines: int) -> list[str]:
+def iter_sidecar_srts(video: Path) -> list[Path]:
+    """Every sidecar .srt that belongs to this video (including .en.srt)."""
+    video = Path(video)
+    stem = video.with_suffix("")
+    candidates = [
+        video.with_suffix(".srt"),
+        Path(str(stem) + ".en.srt"),
+        Path(str(stem) + ".eng.srt"),
+    ]
+    parent = video.parent
+    if parent.is_dir():
+        candidates.extend(sorted(parent.glob(video.stem + "*.srt")))
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if not is_sidecar_srt(video, candidate):
+            continue
+        try:
+            key = candidate.resolve()
+        except OSError:
+            key = candidate
+        if key in seen or not candidate.is_file():
+            continue
+        seen.add(key)
+        found.append(candidate)
+    return found
+
+
+_SRT_CLOCK_RE = re.compile(
+    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*"
+    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
+)
+
+
+def _clock_to_ms(hours: str, minutes: str, seconds: str, millis: str) -> int:
+    ms = (millis + "000")[:3]
+    return (
+        (int(hours) * 3600 + int(minutes) * 60 + int(seconds)) * 1000
+        + int(ms)
+    )
+
+
+def _cue_in_window(mid_ms: int, start_ms: int | None, end_ms: int | None) -> bool:
+    if start_ms is None or end_ms is None:
+        return True
+    return start_ms <= mid_ms <= end_ms
+
+
+def _parse_srt_file(
+    path: Path,
+    max_lines: int,
+    *,
+    offset_minutes: float | None = None,
+    scan_duration_minutes: float | None = None,
+) -> list[str]:
+    """Read dialogue cues, optionally limited to [offset, offset+duration].
+
+    When a window is requested, cues outside it are dropped. The sampler does
+    not fall back to the start of the file — that made every split of a
+    multi-episode sidecar see the same opening dialogue.
+    """
+    start_ms: int | None = None
+    end_ms: int | None = None
+    if offset_minutes is not None and scan_duration_minutes is not None:
+        start_ms = int(float(offset_minutes) * 60 * 1000)
+        end_ms = int((float(offset_minutes) + float(scan_duration_minutes)) * 60 * 1000)
+
     try:
         import pysrt
     except ImportError:
         text = path.read_text(encoding="utf-8", errors="replace")
         lines = []
         for block in re.split(r"\n\s*\n", text):
-            parts = block.strip().splitlines()
-            if len(parts) >= 3:
+            stripped = block.strip()
+            if not stripped:
+                continue
+            clock = _SRT_CLOCK_RE.search(stripped)
+            mid_ms = None
+            if clock:
+                start = _clock_to_ms(*clock.group(1, 2, 3, 4))
+                end = _clock_to_ms(*clock.group(5, 6, 7, 8))
+                mid_ms = (start + end) // 2
+            if mid_ms is not None and not _cue_in_window(mid_ms, start_ms, end_ms):
+                continue
+            if start_ms is not None and mid_ms is None:
+                continue
+            parts = stripped.splitlines()
+            if clock:
+                text_lines = []
+                seen_clock = False
+                for part in parts:
+                    if _SRT_CLOCK_RE.search(part):
+                        seen_clock = True
+                        continue
+                    if not seen_clock:
+                        continue
+                    text_lines.append(part)
+                if text_lines:
+                    lines.append(" ".join(text_lines))
+            elif len(parts) >= 3:
                 lines.append(" ".join(parts[2:]))
             elif len(parts) == 2 and "-->" not in parts[0]:
                 lines.append(parts[-1])
         return unique_quality_lines(lines, max_lines=max_lines)
 
     subs = pysrt.open(str(path), encoding="utf-8", error_handling="pysrt.ERROR_REPLACE")
-    return unique_quality_lines([s.text for s in subs], max_lines=max_lines)
+    selected: list[str] = []
+    for cue in subs:
+        mid = (cue.start.ordinal + cue.end.ordinal) // 2
+        if not _cue_in_window(mid, start_ms, end_ms):
+            continue
+        selected.append(cue.text)
+    return unique_quality_lines(selected, max_lines=max_lines)
 
 
 def _subtitle_stream_map_index(tracks: list[SubtitleTrack], track: SubtitleTrack) -> int:
@@ -494,7 +604,12 @@ def sample_dialogue(
 
     external = find_external_subtitle(path)
     if external:
-        lines = _parse_srt_file(external, max_lines)
+        lines = _parse_srt_file(
+            external,
+            max_lines,
+            offset_minutes=off,
+            scan_duration_minutes=scan,
+        )
         q = sample_quality(lines)
         return DialogueSample(
             lines=lines,
@@ -654,7 +769,8 @@ def season_hint_from_path(path: Path) -> int | None:
         r"(?i)season[\s._-]*(\d{1,2})",
         r"(?i)(?:^|[^a-z0-9])s(?:eason)?[\s._-]*0*(\d{1,2})(?:[^0-9]|$)",
         r"(?i)_s(\d{1,2})(?:_|$|d|disc)",
-        r"(?i)(?:^|[^0-9])s(\d{1,2})(?:_d|_disc|d\d|[^0-9]|$)",
+        # Season marker must not sit inside a word (DS9 is not season 9).
+        r"(?i)(?:^|[^a-z0-9])s(\d{1,2})(?:_d|_disc|d\d|[^0-9]|$)",
     ]
     for part in reversed(text_parts):
         for pat in patterns:
@@ -681,7 +797,7 @@ def discover_disc_folders(root: Path) -> list[Path]:
     if not root.is_dir():
         return []
     discs: list[Path] = []
-    for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+    for child in root.iterdir():
         if not child.is_dir() or child.name.startswith("."):
             continue
         # has any video in tree?
@@ -692,17 +808,35 @@ def discover_disc_folders(root: Path) -> list[Path]:
                 break
         if found:
             discs.append(child)
+    from episodeid.renamer import natural_sort_key
+
+    discs.sort(key=lambda p: natural_sort_key(p.name))
     return discs
 
 
 def detect_multipart(name: str) -> int | None:
-    """Return part number if filename looks like multi-part of one episode."""
+    """Return part number if filename looks like multi-part of one episode.
+
+    Leading disc-dump tokens (``DISC1_t01.mkv``, ``cd1.mkv``) are disc/track
+    ids, not ``Part N`` of a single episode.
+    """
     import re
 
-    m = re.search(r"(?i)(?:^|[^a-z])(?:part|cd|disc|disk)[\s._-]*(\d{1,2})(?:[^0-9]|$)", name)
+    m = re.search(r"(?i)(?:^|[^a-z])part[\s._-]*(\d{1,2})(?:[^0-9]|$)", name)
     if m:
         return int(m.group(1))
     m = re.search(r"(?i)[Ss]\d{1,2}[Ee]\d{1,2}[\s._-]*[Pp](?:art)?(\d{1,2})", name)
+    if m:
+        return int(m.group(1))
+    if re.match(
+        r"(?i)^(?:disc|disk|cd)[\s._-]*\d{1,2}(?:_t\d+|_track\d+)?(?:\.[^.]+)?$",
+        name,
+    ):
+        return None
+    m = re.search(
+        r"(?i)(?:^|[^a-z0-9])(?:cd|disc|disk)[\s._-]*(\d{1,2})(?:[^0-9]|$)",
+        name,
+    )
     if m:
         return int(m.group(1))
     return None

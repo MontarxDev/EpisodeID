@@ -525,6 +525,81 @@ def pick_primary_free_block(
     return block[:n_tracks] if block else free_j[:n_tracks]
 
 
+# Order is a local preference. Beyond two slots the penalty stops growing so a
+# strong dialogue match can still win on a shuffled or DVD-order disc.
+_ORDER_PENALTY_CAP_STEPS = 2
+
+
+def _hungarian_minimize(cost: list[list[float]]) -> list[int]:
+    """Column chosen for each row of a square cost matrix (minimization)."""
+    n = len(cost)
+    u = [0.0] * (n + 1)
+    v = [0.0] * (n + 1)
+    p = [0] * (n + 1)
+    way = [0] * (n + 1)
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = [float("inf")] * (n + 1)
+        used = [False] * (n + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = float("inf")
+            j1 = 0
+            for j in range(1, n + 1):
+                if used[j]:
+                    continue
+                cur = cost[i0 - 1][j - 1] - u[i0] - v[j]
+                if cur < minv[j]:
+                    minv[j] = cur
+                    way[j] = j0
+                if minv[j] < delta:
+                    delta = minv[j]
+                    j1 = j
+            for j in range(n + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    assignment = [-1] * n
+    for j in range(1, n + 1):
+        if p[j]:
+            assignment[p[j] - 1] = j - 1
+    return assignment
+
+
+def _maximize_assignment(scores: list[list[float]]) -> list[int]:
+    """Return the column index assigned to each row, maximizing the score sum."""
+    if not scores or not scores[0]:
+        return [-1] * len(scores)
+    n_rows = len(scores)
+    n_cols = len(scores[0])
+    n = max(n_rows, n_cols)
+    # Dummy cells are worse than any real dialogue score (scores are <= 100).
+    dummy = 1_000_000.0
+    cost = [[dummy] * n for _ in range(n)]
+    for i in range(n_rows):
+        for j in range(n_cols):
+            cost[i][j] = -float(scores[i][j])
+    chosen = _hungarian_minimize(cost)
+    out: list[int] = []
+    for i in range(n_rows):
+        col = chosen[i] if i < len(chosen) else -1
+        out.append(col if 0 <= col < n_cols else -1)
+    return out
+
+
 def reassign_sequential_disc(
     results: list[MatchResult],
     episodes: list[Episode],
@@ -536,12 +611,14 @@ def reassign_sequential_disc(
     low_threshold: float = 55.0,
     auto_threshold: float = 70.0,
 ) -> list[MatchResult]:
-    """Assign season-disc tracks to a contiguous free episode block.
+    """Assign season-disc tracks from dialogue, with track order as a penalty.
 
     - Drops outlier tracks (e.g. D1_t08 among E* rips) from ranking.
-    - Uses longest contiguous free run (not gappy free list).
-    - Only allows ±1 slot deviation unless sequential score is terrible.
-    - Blends dialogue conf with layout conf for sequential_prior rows.
+    - Uses the longest contiguous free run as the layout anchor.
+    - Subtracts ``order_penalty`` points per slot away from that layout, capped
+      at two slots, then picks the assignment that maximizes the adjusted scores.
+    - Confidence is the dialogue score of the chosen episode. A weak dialogue
+      match is not blended with a fixed layout score and is not auto-selected.
     """
     from episodeid.renamer import natural_sort_key
 
@@ -592,29 +669,43 @@ def reassign_sequential_disc(
     if not target_block:
         target_block = free_j_all[: len(assignable)]
 
-    # STRICT sequential: track rank i → target_block[i].
-    # Dialogue only affects confidence — never open mid-block holes (E04→E06).
-    assignment: dict[int, tuple[int, float, bool]] = {}
-    claimed_ep_j: set[int] = set()
+    # Dialogue leads. Track order subtracts order_penalty per slot from the
+    # layout anchor (capped), which is enough to reject a weak far jump and
+    # not enough to hide a reversed or DVD-order disc.
+    free_pos = {j: i for i, j in enumerate(free_j_all)}
+    anchor = free_pos.get(target_block[0], 0)
+    candidates = list(free_j_all)
+    penalty = max(0.0, float(order_penalty))
+    adjusted: list[list[float]] = []
+    raw_scores: list[list[float]] = []
+    distances: list[list[int]] = []
     for rank, file_i in enumerate(assignable):
-        row = score_matrix[file_i]
-        if rank < len(target_block):
-            ep_j = target_block[rank]
-            raw = float(row[ep_j]) if ep_j < len(row) else 50.0
-            sequential = True
-        else:
-            # More tracks than primary block: best remaining free (orphans)
-            leftovers = [j for j in free_j_all if j not in claimed_ep_j]
-            if not leftovers:
-                continue
-            ep_j = max(
-                leftovers,
-                key=lambda j: float(row[j]) if j < len(row) else 0.0,
-            )
+        row = score_matrix[file_i] if file_i < len(score_matrix) else []
+        adj_row: list[float] = []
+        raw_row: list[float] = []
+        dist_row: list[int] = []
+        for ep_j in candidates:
             raw = float(row[ep_j]) if ep_j < len(row) else 0.0
-            sequential = False
-        claimed_ep_j.add(ep_j)
-        assignment[file_i] = (ep_j, raw, sequential)
+            dist = abs(int(free_pos.get(ep_j, anchor) - anchor) - rank)
+            steps = min(dist, _ORDER_PENALTY_CAP_STEPS)
+            # Tiny distance term breaks exact ties toward track order.
+            adj_row.append(raw - penalty * steps - dist * 1e-3)
+            raw_row.append(raw)
+            dist_row.append(dist)
+        adjusted.append(adj_row)
+        raw_scores.append(raw_row)
+        distances.append(dist_row)
+
+    chosen_cols = _maximize_assignment(adjusted)
+    assignment: dict[int, tuple[int, float, bool]] = {}
+    for rank, file_i in enumerate(assignable):
+        col = chosen_cols[rank] if rank < len(chosen_cols) else -1
+        if col < 0 or col >= len(candidates):
+            continue
+        ep_j = candidates[col]
+        raw = raw_scores[rank][col]
+        dist = distances[rank][col]
+        assignment[file_i] = (ep_j, raw, dist <= 1)
 
     for file_i, (ep_j, sc, sequential) in assignment.items():
         ep = episodes[ep_j]
@@ -623,14 +714,8 @@ def reassign_sequential_disc(
         r.episode = ep.episode
         r.title = ep.title
         dialogue_conf = max(0.0, min(100.0, float(sc)))
-        layout_conf = 90.0 if sequential else 80.0
-        # Layout-backed blend: correct order shouldn't look like a coin-flip
-        blended = (
-            0.50 * dialogue_conf + 0.50 * layout_conf
-            if sequential
-            else 0.70 * dialogue_conf + 0.30 * layout_conf
-        )
-        r.confidence = round(max(0.0, min(100.0, blended)), 1)
+        # Real dialogue confidence — do not blend in a fixed layout score.
+        r.confidence = round(dialogue_conf, 1)
         r.low_confidence = dialogue_conf < low_threshold
         r.error = None
         flags = [
@@ -651,9 +736,7 @@ def reassign_sequential_disc(
             flags.append("sequential_disc")
         if sequential and "sequential_prior" not in flags:
             flags.append("sequential_prior")
-        if dialogue_conf < low_threshold:
-            flags.append("review")
-        elif blended < auto_threshold:
+        if dialogue_conf < auto_threshold:
             flags.append("review")
         r.flags = flags
         if r.track_info and "dlg=" not in (r.track_info or ""):
