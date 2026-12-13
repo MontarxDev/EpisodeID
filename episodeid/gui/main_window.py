@@ -40,7 +40,7 @@ from episodeid.config import (
 from episodeid.deps import summary_text
 from episodeid.gui.settings_dialog import SettingsDialog
 from episodeid.gui.styles import confidence_colors, stylesheet_for
-from episodeid.gui.workers import ApplyWorker, IdentifyWorker
+from episodeid.gui.workers import ApplyWorker, IdentifyWorker, RetryWorker
 from episodeid.metadata import TMDBClient, TMDBError
 from episodeid.models import ProgressEvent, RenamePlanRow, SeriesInfo
 from episodeid.renamer import (
@@ -50,6 +50,7 @@ from episodeid.renamer import (
     export_json,
     format_new_name,
     plan_summary_counts,
+    sanitize_proposed_filename,
     season_dir_name,
     source_folder_label,
     undo_last,
@@ -952,7 +953,12 @@ class MainWindow(QMainWindow):
             row.official_title = item.text().strip()
             self._rebuild_proposed(row_idx)
         elif col == COL_NEW:
-            row.proposed_name = item.text().strip()
+            safe = sanitize_proposed_filename(item.text())
+            row.proposed_name = safe
+            if item.text() != safe:
+                self.table.blockSignals(True)
+                item.setText(safe)
+                self.table.blockSignals(False)
 
     def _output_root_path(self) -> Path:
         scan = Path(self.folder_edit.text().strip() or ".")
@@ -1020,7 +1026,12 @@ class MainWindow(QMainWindow):
                 row.selected = item.checkState() == Qt.Checked
             new_item = self.table.item(table_i, COL_NEW)
             if new_item:
-                row.proposed_name = new_item.text().strip()
+                safe = sanitize_proposed_filename(new_item.text())
+                row.proposed_name = safe
+                if new_item.text() != safe:
+                    self.table.blockSignals(True)
+                    new_item.setText(safe)
+                    self.table.blockSignals(False)
 
         # Re-run collision check after manual edits
         from episodeid.renamer import apply_global_unique_assignment, detect_output_collisions
@@ -1063,8 +1074,11 @@ class MainWindow(QMainWindow):
     def _on_apply_finished(self, successes: list, failures: list) -> None:
         self.apply_btn.setEnabled(True)
         n_split = sum(1 for s in successes if (s.get("type") or "rename") == "split")
-        n_ren = len(successes) - n_split
+        n_side = sum(1 for s in successes if s.get("type") == "sidecar")
+        n_ren = len(successes) - n_split - n_side
         msg = f"Applied {n_ren} rename(s) and {n_split} split(s)."
+        if n_side:
+            msg += f" Moved {n_side} sidecar subtitle(s)."
         if failures:
             msg += f"\n{len(failures)} failed:\n" + "\n".join(
                 f"{f.get('path')}: {f.get('error')}" for f in failures[:10]
@@ -1128,23 +1142,36 @@ class MainWindow(QMainWindow):
             except TMDBError as exc:
                 QMessageBox.critical(self, "TMDB", str(exc))
                 return
-        from episodeid.pipeline import retry_problem_rows
-
         folder = Path(self.folder_edit.text().strip())
         self.retry_btn.setEnabled(False)
         self.progress_label.setText("Retrying problem rows…")
-        try:
-            self.plan = retry_problem_rows(
-                self.plan,
-                folder=folder,
-                series=self.series,
-                episodes=self.episodes,
-                settings=self.settings,
-                progress=lambda ev: self.progress_label.setText(ev.message),
-            )
-            self._fill_table()
-            self.progress_label.setText("Retry complete — review table")
-        except Exception as exc:
-            QMessageBox.critical(self, "Retry failed", str(exc))
-        finally:
-            self.retry_btn.setEnabled(True)
+        self._retry_thread = QThread(self)
+        self._retry_worker = RetryWorker(
+            list(self.plan),
+            folder,
+            self.series,
+            list(self.episodes),
+            self.settings,
+        )
+        self._retry_worker.moveToThread(self._retry_thread)
+        self._retry_thread.started.connect(self._retry_worker.run)
+        self._retry_worker.progress.connect(self._on_retry_progress)
+        self._retry_worker.finished.connect(self._on_retry_finished)
+        self._retry_worker.failed.connect(self._on_retry_failed)
+        self._retry_worker.finished.connect(self._retry_thread.quit)
+        self._retry_worker.failed.connect(self._retry_thread.quit)
+        self._retry_thread.start()
+
+    def _on_retry_progress(self, ev: ProgressEvent) -> None:
+        self.progress_label.setText(ev.message)
+
+    def _on_retry_finished(self, plan: list) -> None:
+        self.plan = list(plan)
+        self._fill_table()
+        self.progress_label.setText("Retry complete — review table")
+        self.retry_btn.setEnabled(True)
+
+    def _on_retry_failed(self, message: str) -> None:
+        self.retry_btn.setEnabled(True)
+        self.progress_label.setText("Retry failed")
+        QMessageBox.critical(self, "Retry failed", message)
